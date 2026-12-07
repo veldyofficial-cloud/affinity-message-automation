@@ -30,7 +30,7 @@ async function jwt({email='veldy.official@gmail.com',aud=[AUD],tamper=false}={})
  return `${head}.${payload}.${base64url(tamper?new Uint8Array(255):new Uint8Array(signature))}`;
 }
 
-async function mockServices() {
+async function mockServices({studentEmailById={}}={}) {
  if (!signingKey){
   const keys=await crypto.subtle.generateKey({name:'RSASSA-PKCS1-v1_5',modulusLength:2048,publicExponent:new Uint8Array([1,0,1]),hash:'SHA-256'},true,['sign','verify']);
   signingKey=keys.privateKey;
@@ -53,7 +53,12 @@ async function mockServices() {
       const lastDevice=[...currentRequests].reverse().find(x=>x.query.includes('change_multiple_column_values('));
       if(lastDevice) data.items[0].column_values[0].text=JSON.parse(lastDevice.variables.values)[COL.device].label;
     }
-    else if(q.includes('items(ids:')) data={items:(call.variables.ids||[]).map(id=>({id,name:`Demo Student ${id}`,board:{id:'1879266175'},column_values:[{id:'text_mksvtgc8',text:`student${id}@example.com`}] }))};
+    else if(q.includes('items(ids:')) data={items:(call.variables.ids||[]).map(id=>{
+      const configured=Object.prototype.hasOwnProperty.call(studentEmailById,String(id))
+        ? studentEmailById[String(id)] : `student${id}@example.com`;
+      return {id,name:`Demo Student ${id}`,board:{id:'1879266175'},
+        column_values:configured===null?[]:[{id:'text_mksvtgc8',text:configured}]};
+    })};
     else if(q.includes('users(ids:')) data={users:(call.variables.ids||[]).map(id=>{const t=TEACHERS.find(t=>t.id===Number(id));return t?{id,name:t.name}:null;}).filter(Boolean)};
     else if(q.includes('items_page(')) data={boards:[{items_page:{cursor:null,items:[{id:'14500123',name:'Demo Student'}]}}]};
     else if(q.includes('create_item(')){
@@ -621,6 +626,58 @@ test('Unlinked registration rejects individual absence and missing student name'
    absences:[{date:'2026-11-16',studentIds:[14500123]}]};
  const invalid=await worker.fetch(request('/api/approve',token,bad),env,{});
  assert.equal(invalid.status,400);
+ assert.equal(currentRequests.filter(x=>x.query.includes('create_item(')).length,0);
+ globalThis.fetch=realFetch;
+});
+
+test('PC registration succeeds without Student DB EMAIL and leaves Monday EMAIL blank',async()=>{
+ const token=await jwt();
+ for(const [label,email] of [['empty',''],['whitespace','  '],['missing-column',null]]){
+  await mockServices({studentEmailById:{14500123:email}});
+  currentRequests=[];
+  const payload={...input(),itemName:'[BRANDING] PERSONAL COURSE PC MISSING EMAIL '+label};
+  const response=await worker.fetch(request('/api/approve',token,payload),env,{});
+  assert.equal(response.status,200,await response.clone().text());
+  assert.equal((await response.json()).ok,true);
+  const parents=currentRequests.filter(x=>x.query.includes('create_item('));
+  assert.equal(parents.length,1);
+  const cols=JSON.parse(parents[0].variables.values);
+  assert.equal(cols[COL.email],undefined,'An empty email must not be invented');
+  assert.deepEqual(cols[COL.studentRelation],{item_ids:[14500123]});
+  assert.equal(cols[COL.device].label,'PC');
+  assert.equal(currentRequests.filter(x=>x.query.includes('create_subitem(')).length,5);
+  assert.equal(currentRequests.filter(x=>x.query.includes('create_update(')).length,1);
+ }
+ globalThis.fetch=realFetch;
+});
+
+test('PC GROUP with some missing Student DB emails includes only populated emails',async()=>{
+ await mockServices({studentEmailById:{14500123:'',14500124:'member@example.com'}});
+ currentRequests=[];
+ const token=await jwt();
+ const payload={...input(),itemName:'[BRANDING] PERSONAL COURSE PC PARTIAL EMAIL GROUP',
+   classType:'GROUP',studentIds:[14500123,14500124],
+   studentNotices:[14500123,14500124].map(id=>({
+     studentId:id,name:`Demo Student ${id}`,message:`Affinity Universe: TEST ${id} [BRANDING] PERSONAL COURSE`
+   }))};
+ const response=await worker.fetch(request('/api/approve',token,payload),env,{});
+ assert.equal(response.status,200,await response.clone().text());
+ const parent=JSON.parse(currentRequests.find(x=>x.query.includes('create_item(')).variables.values);
+ assert.equal(parent[COL.email],'member@example.com');
+ assert.deepEqual(parent[COL.studentRelation],{item_ids:[14500123,14500124]});
+ assert.equal(parent[COL.duration].label,'60m');
+ assert.equal(currentRequests.filter(x=>x.query.includes('create_update(')).length,1);
+ globalThis.fetch=realFetch;
+});
+
+test('PC still rejects malformed nonempty Student DB EMAIL before Monday item creation',async()=>{
+ await mockServices({studentEmailById:{14500123:'not-an-address'}});
+ currentRequests=[];
+ const response=await worker.fetch(request('/api/approve',await jwt(),{
+   ...input(),itemName:'[BRANDING] PERSONAL COURSE PC MALFORMED EMAIL TEST'
+ }),env,{});
+ assert.equal(response.status,400);
+ assert.match((await response.json()).error,/STUDENT DB EMAIL 형식을 확인해 주세요/);
  assert.equal(currentRequests.filter(x=>x.query.includes('create_item(')).length,0);
  globalThis.fetch=realFetch;
 });
